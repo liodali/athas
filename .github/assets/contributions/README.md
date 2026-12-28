@@ -21,3 +21,12 @@ window, a live agent, or a terminal interaction.
 
 The fixture was passed through `ATHAS_AGENT_FIXTURE`; the project through
 `ATHAS_SNAPSHOT_PROJECT`. Invalid Mermaid remains a code block in the after image.
+
+- `follow-ups-after.png`: dev-bridge capture of a fixture session (dark, macOS)
+  whose reply ends in two suggestions: each chip has a copy button beside it and
+  "Do them all" follows them. Clicking a copy button put that chip's exact prompt
+  on the clipboard (`pbpaste`); clicking "Do them all" sent one user message with
+  both prompts in chip order (`follow-ups-do-all.png`, full window; the turn then
+  fails here because this environment has no provider API key — the fixture
+  entries dropping after a failed start is pre-existing behavior, reproduced by
+  clicking an unmodified suggestion chip the same way).
