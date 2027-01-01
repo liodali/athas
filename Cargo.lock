@@ -222,6 +222,7 @@ dependencies = [
  "libc",
  "log",
  "lsp_client",
+ "markdown",
  "notifications",
  "objc2 0.6.5",
  "onboarding",
@@ -731,48 +732,6 @@ dependencies = [
  "theme",
  "ui",
  "workbench",
- "workspace",
-]
-
-[[package]]
-name = "athas_web"
-version = "0.1.0"
-dependencies = [
- "account",
- "agent_ui",
- "anyhow",
- "athas_server",
- "browser_view",
- "collaboration",
- "docker_view",
- "editor",
- "extensions",
- "extensions_ui",
- "file_tree",
- "futures",
- "git_diff",
- "git_panel",
- "github",
- "github_panel",
- "gpui-pre",
- "gpui-pre-platform",
- "js-sys",
- "lsp_client",
- "notifications",
- "search_panel",
- "serde",
- "serde_json",
- "settings",
- "settings_ui",
- "tempfile",
- "terminal_view",
- "theme",
- "ui",
- "wasm-bindgen",
- "web-sys",
- "web_protocol",
- "workbench",
- "workbench_api",
  "workspace",
 ]
 
@@ -5575,9 +5534,11 @@ name = "markdown"
 version = "0.1.0"
 dependencies = [
  "gpui-pre",
+ "mermaid-svg",
  "pulldown-cmark",
  "theme",
  "ui",
+ "util",
 ]
 
 [[package]]
@@ -5651,6 +5612,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mermaid-svg"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "385c3195b4fe882d9f2f383060c9b1cb46511dfc5e2762dc617f132f2bb13543"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7926,6 +7896,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "resource_manager"
+version = "0.1.0"
+dependencies = [
+ "gpui-pre",
+ "sysinfo",
+ "theme",
+ "ui",
+]
+
+[[package]]
 name = "resvg"
 version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9310,6 +9290,7 @@ dependencies = [
  "serde_json",
  "settings",
  "tempfile",
+ "util",
  "uuid",
 ]
 
@@ -11760,6 +11741,7 @@ dependencies = [
  "paths",
  "previews",
  "remote",
+ "resource_manager",
  "run_actions",
  "search_panel",
  "serde_json",
