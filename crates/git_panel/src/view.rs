@@ -12,15 +12,51 @@ use theme::{ActiveTheme, ThemeColors};
 use ui::{Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconName, IconSize, Plane, metrics, typography};
 
 use crate::{
-    DraftKind, GitPanel, GitSection, PanelTab, RepoState, Section,
+    DraftKind, GitPanel, PanelTab, RepoState, Section,
     model::{self, ChangeFile, can_discard, filter_files, plural, short_hash, status_letter},
     repository::{FileStatus, RemoteOp},
 };
 
-/// How many rows one repository shows in the multi-repository panel, where it has no scroll of
-/// its own: enough to work in, few enough that a tree with thousands of changes does not take
-/// the window down with it.
-const EMBEDDED_ROWS: usize = 200;
+/// The rows a section shows before its changes scroll in place, until its edge is dragged. An
+/// ordinary set of changes is all there to read; only a long one is cut, so the repositories
+/// below it stay within reach.
+const SECTION_AUTO_ROWS: usize = 20;
+
+/// How tall the first one or two file changes of a section are: shrinking a dragged section stops
+/// there. Scaled; divide
+/// by the zoom before mixing with the unscaled stored heights.
+pub(crate) fn section_changes_height(rows: &[ChangeRow]) -> gpui::Pixels {
+    // With a single change the row fits, and an empty repository keeps a small strip for its
+    // message.
+    let mut files = 0;
+    let mut shown = 0;
+    for row in rows {
+        shown += 1;
+        if matches!(row, ChangeRow::File { .. }) {
+            files += 1;
+            if files == 2 {
+                break;
+            }
+        }
+    }
+    if files == 0 {
+        return px(72.);
+    }
+    metrics::list_row() * shown + metrics::sidebar_inset()
+}
+
+/// How the changes list is laid out inside its panel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangesLayout {
+    /// The single repository panel: the list is the whole remaining pane and virtualised.
+    Panel,
+    /// A multi-repository section that has not been dragged: its rows cap their own height and
+    /// scroll, so a short repository hugs its content and a long one stops growing.
+    SectionAuto,
+    /// A multi-repository section with a dragged height: the rows take the room the chrome
+    /// above them leaves and scroll it.
+    SectionBounded,
+}
 
 /// A sidebar bar: the identity row and the toolbars.
 fn bar_height() -> gpui::Pixels { px(32.) }
@@ -67,7 +103,7 @@ fn diff_numbers(additions: usize, deletions: usize, colors: &ThemeColors) -> Opt
         div()
             .flex()
             .flex_none()
-            .gap(px(4.))
+            .gap(metrics::space_sm())
             .font_family(typography::MONO_FONT)
             .text_size(typography::text_caption())
             .when(additions > 0, |this| this.child(div().text_color(colors.git_added).child(format!("+{additions}"))))
@@ -123,8 +159,6 @@ pub(crate) enum ChangeRow {
     /// A folder's caption in `gitChangesFolderView`.
     Folder { key: String, dir: String, count: usize },
     File { file: ChangeFile, show_dir: bool, nested: bool },
-    /// What the panel is not showing, at the end of an embedded repository's short list.
-    More(usize),
 }
 
 /// Opens a row's menu at a point of the window.
@@ -161,10 +195,10 @@ impl Row {
             item = item.text_tooltip(text);
         }
         if !self.meta.is_empty() {
-            item = item.trailing(div().flex().items_center().gap(px(6.)).text_size(typography::text_caption()).children(self.meta));
+            item = item.trailing(div().flex().items_center().gap(metrics::space()).text_size(typography::text_caption()).children(self.meta));
         }
         if !self.actions.is_empty() {
-            item = item.hover_trailing(div().flex().items_center().gap(px(2.)).children(self.actions));
+            item = item.hover_trailing(div().flex().items_center().gap(metrics::space_xs()).children(self.actions));
         }
         if let Some(menu) = self.context {
             item = item.on_secondary_mouse_down(move |event, window, cx| {
@@ -250,13 +284,28 @@ impl GitPanel {
                             // sideways, names and all, off the left of the panel.
                             .min_w_0()
                             .overflow_x_hidden()
-                            .child(self.render_changes(colors, window, cx)),
+                            .child(self.render_changes(colors, window, cx, ChangesLayout::Panel)),
                     ),
                 PanelTab::History => {
-                    let body = self.section_body(GitSection::History, cx);
-                    let actions = div().flex().flex_none().items_center().gap(px(2.)).children(body.actions).into_any_element();
-                    this.child(self.render_tab_strip(Some(actions), cx))
-                        .children(body.filters)
+                    let query = self.history_filter_input.read(cx).text().trim().to_lowercase();
+                    let body = self.history_body(&query, false, cx);
+                    let open = self.history_filter_is_open(cx);
+                    let search = Button::icon("git-history-filter", IconName::Filter)
+                        .size(ButtonSize::XSmall)
+                        .active(open)
+                        .tooltip(if open { "Hide search" } else { "Search commits" })
+                        .on_click(cx.listener(|panel, _, window, cx| panel.toggle_history_filter(window, cx)));
+                    let filter = open.then(|| {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(28.))
+                            .px(metrics::sidebar_inset() + px(6.))
+                            .child(self.history_filter_input.clone())
+                    });
+                    this.child(self.render_tab_strip(Some(search.into_any_element()), cx))
+                        .children(filter)
                         .child(self.render_history(body.rows, body.empty, cx))
                 }
             })
@@ -280,10 +329,10 @@ impl GitPanel {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(metrics::space_xs())
             .h(bar_height())
-            .pl(px(8.))
-            .pr(px(8.))
+            .pl(metrics::space_md())
+            .pr(metrics::space_md())
             .child(tabs)
             .child(div().flex_1().min_w_0())
             .children(trailing)
@@ -292,7 +341,7 @@ impl GitPanel {
     /// The History tab's commits, scrolling under the strip.
     fn render_history(&self, rows: Vec<AnyElement>, empty: EmptyState, cx: &mut Context<Self>) -> AnyElement {
         if rows.is_empty() {
-            return div().flex().flex_1().items_center().justify_center().p(px(16.)).child(empty).into_any_element();
+            return div().flex().flex_1().items_center().justify_center().p(metrics::space_xl()).child(empty).into_any_element();
         }
         let list = div()
             .id("git-history-list")
@@ -304,10 +353,10 @@ impl GitPanel {
             .overflow_y_scroll()
             .track_scroll(&self.history_scroll)
             .px(metrics::sidebar_inset())
-            .pb(px(8.))
-            .gap(px(2.))
+            .pb(metrics::space_md())
+            .gap(metrics::space_xs())
             .children(rows);
-        ui::faded_scroll(list, &self.history_scroll, ui::plane_color(ui::Plane::Page, cx)).flex_1().into_any_element()
+        ui::faded_scroll(list, &self.history_scroll, ui::plane_color(ui::Plane::Page, cx), cx).flex_1().into_any_element()
     }
 
     /// The Changes buttons: the filter behind its button, then Compare.
@@ -320,7 +369,7 @@ impl GitPanel {
             .tooltip(if open { "Hide filter" } else { "Filter changes" })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_filter(window, cx)))
             .into_any_element();
-        div().flex().flex_none().items_center().gap(px(2.)).child(filter).child(self.render_compare_button(cx)).into_any_element()
+        div().flex().flex_none().items_center().gap(metrics::space_xs()).child(filter).child(self.render_compare_button(cx)).into_any_element()
     }
 
     /// The Changes filter field, under the strip while it is open.
@@ -339,17 +388,17 @@ impl GitPanel {
             .tooltip(if open { "Hide filter" } else { "Filter changes" })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_filter(window, cx)))
             .into_any_element();
-        let trailing = div().flex().flex_none().items_center().gap(px(2.)).child(filter).child(self.render_compare_button(cx));
+        let trailing = div().flex().flex_none().items_center().gap(metrics::space_xs()).child(filter).child(self.render_compare_button(cx));
         match open {
             true => self.render_toolbar(self.filter_input.clone(), Some(trailing.into_any_element())).into_any_element(),
             false => div()
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(2.))
+                .gap(metrics::space_xs())
                 .h(bar_height())
-                .pl(px(12.))
-                .pr(px(8.))
+                .pl(metrics::space_lg())
+                .pr(metrics::space_md())
                 .child(div().flex_1().min_w_0().text_size(typography::text_caption()).text_color(cx.theme().colors.subtle_foreground).child(plural(self.file_count(), "change")))
                 .child(trailing)
                 .into_any_element(),
@@ -387,9 +436,9 @@ impl GitPanel {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(6.))
+            .gap(metrics::space())
             .h(metrics::chrome_control())
-            .px(px(6.))
+            .px(metrics::space())
             .rounded(metrics::radius_md())
             .text_size(typography::text_sm())
             .hover(move |style| style.bg(accent))
@@ -433,9 +482,9 @@ impl GitPanel {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(metrics::space_xs())
             .h(bar_height())
-            .px(px(8.))
+            .px(metrics::space_md())
             .child(self.render_branch_chip(colors, cx))
             .child(div().flex_1())
             .child(self.render_sync_button(cx))
@@ -505,7 +554,7 @@ impl GitPanel {
         };
         let can_commit = self.can_commit(cx);
         let theme = cx.theme().clone();
-        div().flex_none().px(px(8.)).pt(px(4.)).pb(px(8.)).child(
+        div().flex_none().px(metrics::space_md()).pt(metrics::space_sm()).pb(metrics::space_md()).child(
             div()
                 .flex()
                 .flex_col()
@@ -532,8 +581,8 @@ impl GitPanel {
                 .child(
                     div()
                         .px(px(10.))
-                        .pt(px(8.))
-                        .pb(px(4.))
+                        .pt(metrics::space_md())
+                        .pb(metrics::space_sm())
                         .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                             let keys = &event.keystroke;
                             if keys.key == "enter" && keys.modifiers.shift && (keys.modifiers.platform || keys.modifiers.control) {
@@ -547,10 +596,10 @@ impl GitPanel {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(metrics::space())
                         .pl(px(10.))
-                        .pr(px(4.))
-                        .pb(px(4.))
+                        .pr(metrics::space_sm())
+                        .pb(metrics::space_sm())
                         .child(
                             Button::icon("git-generate-message", IconName::Sparkle)
                                 .size(ButtonSize::XSmall)
@@ -565,64 +614,27 @@ impl GitPanel {
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(metrics::space())
                                 .overflow_hidden()
                                 .child(caption(scope.label(), colors).flex_none())
                                 .when(self.composer_width.get() >= 230., |this| this.children(diff_numbers(additions, deletions, colors))),
                         )
-                        // One 24px primary block with square inner edges (`h-6 overflow-hidden
-                        // rounded-md`): Commit, then the menu chevron behind a faint divider.
-                        // GPUI clips to a rectangle, so a rounded parent does not round a filled
-                        // child: each half rounds its own outer corners instead.
-                        .child({
-                            let (hover, divider) = (colors.primary_hover, colors.primary_foreground.opacity(0.2));
-                            // Commit can be unavailable while the menu is not: with a message
-                            // typed and nothing staged, Stage All & Commit still works. So the
-                            // label dims on its own; dimming the half would leave the chevron
-                            // bright beside it and split the block in two.
-                            let label = if can_commit { colors.primary_foreground } else { colors.primary_foreground.opacity(0.5) };
-                            div()
-                                .flex()
-                                .flex_none()
-                                .h(px(24.))
-                                .text_color(colors.primary_foreground)
-                                .child(
-                                    div()
-                                        .id("git-commit")
-                                        .flex()
-                                        .items_center()
-                                        .px(px(10.))
-                                        .rounded_l(metrics::radius_md())
-                                        .bg(colors.primary)
-                                        .text_size(typography::text_sm())
-                                        .font_weight(typography::MEDIUM)
-                                        .whitespace_nowrap()
-                                        .text_color(label)
-                                        .child(if self.committing { "Committing…" } else { "Commit" })
-                                        .anchored_tooltip(|| ui::Tooltip::new("Commit (⌘↵)"))
-                                        .when(can_commit, |this| {
-                                            this.hover(move |style| style.bg(hover)).on_click(cx.listener(|this, _, _, cx| this.commit(false, false, cx)))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id("git-commit-menu")
-                                        .flex()
-                                        .items_center()
-                                        .px(px(4.))
-                                        .rounded_r(metrics::radius_md())
-                                        .border_l_1()
-                                        .border_color(divider)
-                                        .bg(colors.primary)
-                                        .hover(move |style| style.bg(hover))
-                                        .anchored_tooltip(move || ui::Tooltip::new("More commit options"))
-                                        .child(Icon::new(IconName::ChevronDown).size(IconSize::XSmall).color(colors.primary_foreground))
-                                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                            let entries = this.commit_menu(cx);
-                                            this.show_menu("git-commit", entries, below(event), Anchor::TopRight, window, cx);
-                                        })),
-                                )
-                        }),
+                        // Commit and the menu chevron as one split button. Commit can be unavailable
+                        // while the menu is not (with a message typed and nothing staged, Stage All &
+                        // Commit still works), which the split half allows for.
+                        .child(
+                            Button::new("git-commit", if self.committing { "Committing…" } else { "Commit" })
+                                .variant(ButtonVariant::Accent)
+                                .size(ButtonSize::Small)
+                                .tooltip("Commit")
+                                .shortcut("⌘↵")
+                                .disabled(!can_commit)
+                                .on_click(cx.listener(|this, _, _, cx| this.commit(false, false, cx)))
+                                .split("git-commit-menu", "More commit options", cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    let entries = this.commit_menu(cx);
+                                    this.show_menu("git-commit", entries, below(event), Anchor::TopRight, window, cx);
+                                })),
+                        ),
                 ),
         )
     }
@@ -632,10 +644,10 @@ impl GitPanel {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(metrics::space_xs())
             .h(bar_height())
-            .pl(px(12.))
-            .pr(px(8.))
+            .pl(metrics::space_lg())
+            .pr(metrics::space_md())
             .child(div().flex_1().min_w_0().child(input))
             .children(trailing)
     }
@@ -742,7 +754,7 @@ impl GitPanel {
             .count(self.section_count(section))
             .on_toggle(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)));
         if !actions.is_empty() {
-            header = header.trailing(div().flex().items_center().gap(px(2.)).children(actions));
+            header = header.trailing(div().flex().items_center().gap(metrics::space_xs()).children(actions));
         }
         let header = header.into_any_element();
         match section {
@@ -856,18 +868,6 @@ impl GitPanel {
                 .when(*nested, |this| this.pl(metrics::sidebar_inset() + px(12.)))
                 .child(self.render_file_row(file, *show_dir, colors, cx))
                 .into_any_element(),
-            ChangeRow::More(count) => div()
-                .flex()
-                .flex_none()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .h(metrics::list_row())
-                .px(metrics::sidebar_inset() + px(6.))
-                .text_size(typography::text_caption())
-                .text_color(colors.subtle_foreground)
-                .child(div().min_w_0().truncate().child(format!("{count} more — filter to reach them")))
-                .into_any_element(),
         }
     }
 
@@ -962,7 +962,7 @@ impl GitPanel {
     /// The list itself: every row on screen and no more. A working tree with thousands of
     /// changes drew every row of every section on every frame before this, which is what made
     /// the panel unusable on one.
-    fn render_changes(&mut self, colors: &ThemeColors, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_changes(&mut self, _colors: &ThemeColors, _: &mut Window, cx: &mut Context<Self>, layout: ChangesLayout) -> AnyElement {
         self.changes_rows(cx);
         let missing = [Section::Staged, Section::Changes].into_iter()
             .filter(|section| self.stage_drag.as_ref().is_some_and(|(staged, _)| *staged == (*section == Section::Staged)) && !self.rows.iter().any(|row| matches!(row, ChangeRow::Header(current) if current == section)))
@@ -974,36 +974,40 @@ impl GitPanel {
             self.stage_drop(section == Section::Staged, content.into_any_element(), cx)
         }).collect::<Vec<_>>();
         if self.is_visible("changes") && self.file_count() == 0 {
-            return div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(2.))
-                .px(px(12.))
-                .py(px(24.))
-                .text_size(typography::text_sm())
-                .child(div().text_color(colors.muted_foreground).child("Working tree clean"))
-                .child(div().text_color(colors.subtle_foreground).child("Edit something and it will show up here."))
+            return EmptyState::new("Working tree clean")
+                .icon(IconName::GitBranch)
+                .message("Edit something and it will show up here.")
                 .into_any_element();
         }
-        // A repository's section of the multi-repository panel has no height of its own to
-        // scroll in -- the workspace panel scrolls every section together -- so it shows the
-        // first rows and says how many it is holding back.
-        if self.embedded {
-            let shown = self.rows.len().min(EMBEDDED_ROWS);
-            let mut rows: Vec<ChangeRow> = self.rows[..shown].to_vec();
-            let held = self.rows[shown..].iter().filter(|row| matches!(row, ChangeRow::File { .. })).count();
-            if held > 0 {
-                rows.push(ChangeRow::More(held));
-            }
+        // A repository's section of the multi-repository panel scrolls its own changes, under a
+        // height that fits the content up to `SECTION_AUTO_ROWS` until the user drags the
+        // section's edge. The list is virtualised either way: a section that has been dragged
+        // tall must reach every row of a tree with thousands of changes.
+        if layout != ChangesLayout::Panel {
+            let list_id = SharedString::from(format!("git-changes-{}", self.root.display()));
+            let auto = metrics::list_row() * self.rows.len().min(SECTION_AUTO_ROWS) + metrics::sidebar_inset();
+            let list = ui::with_scrollbar_on(
+                gpui::uniform_list(list_id.clone(), self.rows.len(), cx.processor(Self::render_change_rows))
+                    .track_scroll(&self.section_scroll)
+                    .flex_1()
+                    .pb(metrics::sidebar_inset()),
+                ui::Scrollbar::uniform(SharedString::from(format!("{list_id}-scrollbar")), &self.section_scroll).flush(),
+                ui::Plane::Page,
+            );
             return div()
+                .relative()
                 .flex()
                 .flex_col()
                 .w_full()
                 .min_w_0()
-                .pb(metrics::sidebar_inset())
+                .min_h_0()
+                // A file dragged toward an edge scrolls the section's own list, so a stage or
+                // unstage header below the rows on screen can be reached.
+                .child(ui::drag_scroll(&self.section_scroll.0.borrow().base_handle, false))
                 .children(targets)
-                .children(rows.iter().map(|row| self.render_change_row(row, colors, cx)))
+                .child(list)
+                .when(layout == ChangesLayout::SectionAuto, |this| this.h(auto))
+                .when(layout == ChangesLayout::SectionBounded, |this| this.flex_1())
                 .into_any_element();
         }
         div().flex().flex_col().min_h_0().flex_1().relative()
@@ -1038,17 +1042,18 @@ impl GitPanel {
         Some(
             div()
                 .flex()
+                .flex_none()
                 .flex_col()
-                .gap(px(6.))
-                .px(px(12.))
-                .py(px(6.))
+                .gap(metrics::space())
+                .px(metrics::space_lg())
+                .py(metrics::space())
                 .child(caption(format!("New branch from {from}"), colors))
                 .child(self.branch_name_input.clone())
                 .child(
                     div()
                         .flex()
                         .justify_end()
-                        .gap(px(4.))
+                        .gap(metrics::space_sm())
                         .child(Button::new("git-branch-cancel", "Cancel").variant(ButtonVariant::Ghost).size(ButtonSize::Small).on_click(cx.listener(|this, _, _, cx| {
                             this.branch_draft = None;
                             cx.notify();
@@ -1065,7 +1070,7 @@ impl GitPanel {
         )
     }
 
-    fn render_draft(&self, kind: DraftKind, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_draft(&self, kind: DraftKind, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match kind {
             DraftKind::Worktree => "New worktree".to_string(),
             DraftKind::Remote => "Add remote".to_string(),
@@ -1077,18 +1082,18 @@ impl GitPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .px(px(4.))
-            .pt(px(4.))
+            .gap(metrics::space())
+            .px(metrics::space_sm())
+            .pt(metrics::space_sm())
             .pb(px(10.))
-            .child(caption(title, colors).px(px(4.)))
+            .child(caption(title, colors).px(metrics::space_sm()))
             .child(self.draft_first.clone())
             .child(self.draft_second.clone())
             .child(
                 div()
                     .flex()
                     .justify_end()
-                    .gap(px(4.))
+                    .gap(metrics::space_sm())
                     .child(
                         Button::new("git-draft-cancel", "Cancel")
                             .variant(ButtonVariant::Ghost)
@@ -1110,40 +1115,88 @@ impl GitPanel {
     /// One repository's section of a multi-repository Source Control: its branch bar and
     /// sync button, commit box, toolbar and changes, at their natural height (the workspace
     /// panel scrolls all sections together).
-    pub(crate) fn render_embedded_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_embedded_body(&mut self, window: &mut Window, cx: &mut Context<Self>, section_height: Option<f32>) -> AnyElement {
         let colors = cx.theme().colors.clone();
+        let bounded = section_height.is_some();
+        let layout = if bounded { ChangesLayout::SectionBounded } else { ChangesLayout::SectionAuto };
         match &self.repo {
             RepoState::Ready(_) if self.tree.is_some() => {
                 let identity = self.render_identity(&colors, cx).into_any_element();
                 let branch_draft = self.render_branch_draft(&colors, cx);
                 let composer = self.render_composer(&colors, cx).into_any_element();
                 let toolbar = self.render_changes_toolbar(cx).into_any_element();
-                let changes = self.render_changes(&colors, window, cx).into_any_element();
-                let draft = self.draft.map(|kind| self.render_draft(kind, &colors, cx).into_any_element());
+                let changes = self.render_changes(&colors, window, cx, layout).into_any_element();
+                let draft = self.draft.filter(|kind| *kind == DraftKind::Worktree).map(|kind| self.render_draft(kind, &colors, cx).into_any_element());
+                let min_height = self.section_min.clone();
+                // The worktree form is part of the chrome: measured with it, so the section's
+                // minimum reserves its room and the changes list keeps its one or two rows
+                // while the form is open. Below the toolbar, above the files.
+                let chrome = div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .child(identity)
+                    .children(branch_draft)
+                    .child(composer)
+                    .child(toolbar)
+                    .children(draft.map(|draft| div().flex_none().px(metrics::space_md()).child(draft)))
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, _| {
+                                // Unscaled: bounds arrive at the zoom on screen, the stored
+                                // section heights and this cell are kept at 100%.
+                                let min = f32::from(bounds.size.height) / ui::scale::zoom()
+                                    + crate::multi_repo::SECTION_RESIZE_HANDLE;
+                                if (min_height.get() - min).abs() > 0.25 {
+                                    min_height.set(min);
+                                    // The height this frame was decided before the chrome was
+                                    // measured; redraw so the clamp follows what it just grew
+                                    // by (the branch draft opening, a taller commit box). It
+                                    // converges: the chrome's height does not depend on the
+                                    // section's, so the next frame measures the same.
+                                    window.refresh();
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    );
                 div()
                     .flex()
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .pb(px(4.))
-                    .child(identity)
-                    .children(branch_draft)
-                    .child(composer)
-                    .child(toolbar)
-                    .child(div().flex().flex_col().w_full().min_w_0().overflow_x_hidden().child(changes))
-                    .children(draft.map(|draft| div().flex_none().px(px(8.)).child(draft)))
+                    .min_h_0()
+                    .when(bounded, |this| this.flex_1())
+                    .pb(metrics::space_sm())
+                    .child(chrome)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_x_hidden()
+                            .when(bounded, |this| this.flex_1())
+                            .child(changes),
+                    )
                     .into_any_element()
             }
             RepoState::Missing { error } => div()
-                .px(px(12.))
-                .py(px(6.))
+                .px(metrics::space_lg())
+                .py(metrics::space())
                 .text_size(typography::text_caption())
                 .text_color(colors.subtle_foreground)
                 .child(error.clone().unwrap_or_else(|| "Not a Git repository".into()))
                 .into_any_element(),
             _ => div()
-                .px(px(12.))
-                .py(px(6.))
+                .px(metrics::space_lg())
+                .py(metrics::space())
                 .text_size(typography::text_caption())
                 .text_color(colors.subtle_foreground)
                 .child("Loading Git status…")
@@ -1159,7 +1212,11 @@ impl Render for GitPanel {
         // A section of the workspace's Source Control draws only its body; the workspace
         // panel draws every repository's section when there is more than one.
         if self.embedded {
-            let body = self.render_embedded_body(window, cx);
+            // Fresh rows before the height is clamped: the minimum reads the first one or two
+            // file changes, and a change that landed since the last paint has to count now.
+            self.changes_rows(cx);
+            let height = self.effective_section_height();
+            let body = self.render_embedded_body(window, cx, height);
             return div()
                 .id("git-panel-section")
                 .track_focus(&self.focus_handle)
@@ -1167,6 +1224,8 @@ impl Render for GitPanel {
                 .flex_col()
                 .w_full()
                 .min_w_0()
+                .min_h_0()
+                .when(height.is_some(), |this| this.flex_1())
                 .child(body)
                 .children(self.open_menu.as_ref().map(|menu| menu.render()));
         }
@@ -1181,7 +1240,7 @@ impl Render for GitPanel {
                 let header = self.render_single_repo_header(&colors, cx).into_any_element();
                 let branch_draft = self.render_branch_draft(&colors, cx);
                 let changes = self.render_changes_section(&colors, window, cx).into_any_element();
-                let draft = self.draft.map(|kind| self.render_draft(kind, &colors, cx).into_any_element());
+                let draft = self.draft.filter(|kind| *kind == DraftKind::Worktree).map(|kind| self.render_draft(kind, &colors, cx).into_any_element());
                 div()
                     .flex()
                     .flex_col()
@@ -1190,7 +1249,7 @@ impl Render for GitPanel {
                     .child(header)
                     .children(branch_draft)
                     .child(changes)
-                    .children(draft.map(|draft| div().flex_none().px(px(8.)).child(draft)))
+                    .children(draft.map(|draft| div().flex_none().px(metrics::space_md()).child(draft)))
                     .into_any_element()
             }
             _ => div()
